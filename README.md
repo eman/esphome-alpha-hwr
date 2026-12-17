@@ -34,7 +34,9 @@ delivered to every connected subscriber, so DEBUG is opt-in — put your own
 - **ESPHome 2026.2.0 or newer.** Older releases reject the pump package's heap
   diagnostics (`min_free`, `fragmentation`) on ESP32. The firmware was built
   against 2026.2.0 when this floor was set; CI builds against the latest
-  release.
+  release. The quick start and the pump examples use `ota: encryption:`, which
+  needs **ESPHome 2026.9.0 or newer**; on an older release keep
+  `password: !secret ota_password` in the `ota:` block instead.
 - **alpha_hwr**: ESP32-class board with BLE (`ESP32`, `ESP32-C3`, `ESP32-S3`)
 - **dhw_demand standalone**: any ESPHome-capable board if you only use Home
   Assistant-fed sensors

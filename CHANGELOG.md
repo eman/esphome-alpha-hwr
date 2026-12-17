@@ -44,8 +44,11 @@
   `ota_password`.** ESPHome 2026.12 warns that a password beside a static API key
   wastes flash and RAM; the bare `encryption:` block reuses the API key, so
   `ota_password` is gone from the examples, the README recipe and
-  `secrets-example.yaml`. If your own config still sets `password:`, it keeps
-  working. `tests/ci-compile.yaml` drops its OTA password, which silences the
+  `secrets-example.yaml`. `ota: encryption:` needs ESPHome 2026.9.0 or newer;
+  the component's own minimum is unchanged. A node already running a password
+  needs two steps: upload once with `password:` still in the config, then switch
+  to `encryption:` (ESPHome's own migration procedure). If your own config still
+  sets `password:`, it keeps working. `tests/ci-compile.yaml` drops its OTA password, which silences the
   warning about a runtime-provisioned API key sharing OTA authority with it.
 - **Start Count and Operating Hours now use `total_increasing`**, matching
   Power-on Hours and cumulative energy. Existing Home Assistant installations
