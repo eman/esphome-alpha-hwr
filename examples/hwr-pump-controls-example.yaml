@@ -59,6 +59,7 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret ota_password  # guards OTA firmware upload
+    # Reuses the api key above, so there is no separate OTA password to manage.
+    encryption:
 
 # alpha_hwr_controls.yaml already declares a restart button ("Restart HWR Pump").

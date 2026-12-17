@@ -63,7 +63,8 @@ logger:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    # Reuses the api key above, so there is no separate OTA password to manage.
+    encryption:
 
 # ── Alpha HWR sensor IDs ───────────────────────────────────────────────────────
 #

@@ -87,7 +87,8 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    # Reuses the api key above, so there is no separate OTA password to manage.
+    encryption:
 ```
 
 Then pair the pump on the first connection: see [Pairing](#pairing). The same
@@ -338,17 +339,15 @@ Every `secrets.yaml` in the tree is gitignored, so it cannot be committed by
 accident.
 
 Filling it in is not optional. The template's `api_key` is deliberately not a
-valid key, its `ap_password` is deliberately too short, and its `ota_password`
-is deliberately commented out, so building straight after the copy fails with an
-error naming whichever you have not set. That is the point: no example in this
+valid key and its `ap_password` is deliberately too short, so building straight
+after the copy fails with an error naming whichever you have not set. That is the point: no example in this
 repository carries a credential that would work if flashed, because an
-encryption key published in a public repository is not encryption, and a
-published OTA password lets anything on your LAN flash the node.
+encryption key published in a public repository is not encryption, and it
+also guards OTA upload, so a published key lets anything on your LAN flash the
+node.
 
-One caveat ESPHome does not warn about: an *empty* `ota_password` is accepted and
-silently disables OTA authentication altogether, and an empty `ap_password`
-likewise leaves the fallback hotspot open. Set real values rather than blanking
-them.
+One caveat ESPHome does not warn about: an empty `ap_password` leaves the
+fallback hotspot open. Set a real value rather than blanking it.
 
 (`tests/ci-compile.yaml` is a CI harness, not a recipe; it omits the API key so
 that CI can compile the component before any secrets are seeded.)

@@ -40,6 +40,13 @@
 
 ### Changed
 
+- **The examples authenticate OTA with `ota: encryption:` instead of an
+  `ota_password`.** ESPHome 2026.12 warns that a password beside a static API key
+  wastes flash and RAM; the bare `encryption:` block reuses the API key, so
+  `ota_password` is gone from the examples, the README recipe and
+  `secrets-example.yaml`. If your own config still sets `password:`, it keeps
+  working. `tests/ci-compile.yaml` drops its OTA password, which silences the
+  warning about a runtime-provisioned API key sharing OTA authority with it.
 - **Start Count and Operating Hours now use `total_increasing`**, matching
   Power-on Hours and cumulative energy. Existing Home Assistant installations
   will collect sum statistics instead of mean/min/max for these two entities;
