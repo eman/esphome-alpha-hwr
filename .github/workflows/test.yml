@@ -247,7 +247,7 @@ jobs:
       # hence the copy into examples/.
       #
       # Deliberately NOT `cp examples/secrets-example.yaml examples/secrets.yaml`. That template
-      # ships an invalid api_key and a commented-out ota_password so that a user
+      # ships an invalid api_key and a too-short ap_password so that a user
       # who copies it and builds gets an error instead of a node secured with a
       # key published in this repository. CI therefore needs its own values, and
       # generates the key rather than hardcoding one, so no working key exists

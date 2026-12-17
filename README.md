@@ -34,7 +34,9 @@ delivered to every connected subscriber, so DEBUG is opt-in — put your own
 - **ESPHome 2026.2.0 or newer.** Older releases reject the pump package's heap
   diagnostics (`min_free`, `fragmentation`) on ESP32. The firmware was built
   against 2026.2.0 when this floor was set; CI builds against the latest
-  release.
+  release. The quick start and the pump examples use `ota: encryption:`, which
+  needs **ESPHome 2026.9.0 or newer**; on an older release keep
+  `password: !secret ota_password` in the `ota:` block instead.
 - **alpha_hwr**: ESP32-class board with BLE (`ESP32`, `ESP32-C3`, `ESP32-S3`)
 - **dhw_demand standalone**: any ESPHome-capable board if you only use Home
   Assistant-fed sensors
@@ -87,7 +89,8 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    # Reuses the api key above, so there is no separate OTA password to manage.
+    encryption:
 ```
 
 Then pair the pump on the first connection: see [Pairing](#pairing). The same
@@ -338,17 +341,15 @@ Every `secrets.yaml` in the tree is gitignored, so it cannot be committed by
 accident.
 
 Filling it in is not optional. The template's `api_key` is deliberately not a
-valid key, its `ap_password` is deliberately too short, and its `ota_password`
-is deliberately commented out, so building straight after the copy fails with an
-error naming whichever you have not set. That is the point: no example in this
+valid key and its `ap_password` is deliberately too short, so building straight
+after the copy fails with an error naming whichever you have not set. That is the point: no example in this
 repository carries a credential that would work if flashed, because an
-encryption key published in a public repository is not encryption, and a
-published OTA password lets anything on your LAN flash the node.
+encryption key published in a public repository is not encryption, and it
+also guards OTA upload, so a published key lets anything on your LAN flash the
+node.
 
-One caveat ESPHome does not warn about: an *empty* `ota_password` is accepted and
-silently disables OTA authentication altogether, and an empty `ap_password`
-likewise leaves the fallback hotspot open. Set real values rather than blanking
-them.
+One caveat ESPHome does not warn about: an empty `ap_password` leaves the
+fallback hotspot open. Set a real value rather than blanking it.
 
 (`tests/ci-compile.yaml` is a CI harness, not a recipe; it omits the API key so
 that CI can compile the component before any secrets are seeded.)
