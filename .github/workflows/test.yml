@@ -260,7 +260,6 @@ jobs:
           wifi_password: "ci-wifi-password"
           ap_password: "ci-ap-password"
           api_key: "$KEY"
-          ota_password: "ci-ota-password"
           EOF
           cp secrets.yaml examples/secrets.yaml
 

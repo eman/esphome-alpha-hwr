@@ -41,7 +41,8 @@
 ### Changed
 
 - **The examples authenticate OTA with `ota: encryption:` instead of an
-  `ota_password`.** ESPHome 2026.12 warns that a password beside a static API key
+  `ota_password`.** The standalone `dhw_demand` recipe in the README, which
+  had no OTA authentication, now does the same. ESPHome 2026.12 warns that a password beside a static API key
   wastes flash and RAM; the bare `encryption:` block reuses the API key, so
   `ota_password` is gone from the examples, the README recipe and
   `secrets-example.yaml`. `ota: encryption:` needs ESPHome 2026.9.0 or newer;
