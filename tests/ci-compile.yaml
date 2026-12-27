@@ -94,7 +94,6 @@ api:
 
 ota:
   - platform: esphome
-    password: "ci-ota"
 
 # CI compiles this config twice, at both ends of the log range (see the
 # firmware-build job in .github/workflows/test.yml), because each end hides a
