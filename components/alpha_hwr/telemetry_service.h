@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/core/log.h"
 #include <functional>
 #include <cstdint>
@@ -98,12 +99,12 @@ class TelemetryService {
   /**
    * Poll telemetry data.
    * 
-   * Sends read requests for all telemetry registers:
+   * Sends read requests for telemetry registers:
    * - Motor state (0x570045)
    * - Flow/pressure (0x5D0122)
    * - Temperature (0x5D012C)
-   * - Alarms (0x580000)
-   * - Warnings (0x58000B)
+   * - Alarms (0x580000), if configured
+   * - Warnings (0x58000B), if configured
    * - Cumulative energy (0x570001), awaited on its separate configured cadence
    * 
    * This should be called periodically (e.g., every 10 seconds) by the
@@ -114,12 +115,15 @@ class TelemetryService {
   /**
    * Process incoming packet.
    * 
-   * Routes legacy telemetry by OpSpec; energy uses its awaited read callback:
-   * - 0x30: Motor state response
-   * - 0x2B: Flow/pressure response
-   * - 0x14: Temperature response
-   * - 0x13: Alarms/warnings response
-   * - 0x0E: Passive notification
+   * Routes validated object types and versions:
+   * - 256 v1/v2/v3: Motor state
+   * - 565 v2: Flow/pressure
+   * - 534 v1/v2: Temperature
+   * - 303 v1: Control status
+   *
+   * Fault arrays (570 v1) use request callbacks because alarms and warnings
+   * share a type and their replies do not identify the requested instance.
+   * Energy uses its awaited type-232/version-1 read callback.
    * 
    * @param data Packet data
    * @param len Length of packet data
@@ -135,35 +139,39 @@ class TelemetryService {
   // Control service (for updating control mode from passive notifications)
   ControlService* control_service_{nullptr};
 
-  // State
-  bool running_ = false;
+  // Retire outstanding callbacks when the session stops.
+  uint32_t generation_{0};
+  bool running_{false};
 
   // Energy polling state
   enum class EnergyReadState : uint8_t { UNKNOWN, AVAILABLE, FAILED, UNSUPPORTED };
   EnergyReadState energy_read_state_{EnergyReadState::UNKNOWN};
-  uint32_t energy_update_interval_ms_{60000};
-  uint32_t last_energy_attempt_ms_{0};
-  uint32_t energy_generation_{0};
   bool energy_attempted_{false};
   bool energy_read_pending_{false};
+  uint32_t energy_update_interval_ms_{60000};
+  uint32_t last_energy_attempt_ms_{0};
 
   // Energy polling helpers
   void poll_energy_();
   void set_energy_read_state_(EnergyReadState state, const char* reason = "no valid response");
 
-  // Handler methods for different telemetry types
-  void handle_motor_state_response(const uint8_t* data, size_t len);
-  void handle_flow_pressure_response(const uint8_t* data, size_t len);
-  void handle_temperature_response(const uint8_t* data, size_t len);
-  void handle_alarms_response(const uint8_t* data, size_t len, uint8_t opspec);
-  void handle_warnings_response(const uint8_t* data, size_t len, uint8_t opspec);
-  void handle_passive_notification(const uint8_t* data, size_t len);
+#ifdef USE_TEXT_SENSOR
+  // Only one type-570 request may be outstanding. After an ambiguous failure
+  // retry that same instance alone, once the late-reply window has elapsed.
+  enum class FaultPoll : uint8_t { IDLE, PENDING, RETRY, RETRY_PENDING, DRAINING };
+  FaultPoll fault_poll_{FaultPoll::IDLE};
+  bool reading_warnings_{false};
+  bool alarms_unsupported_{false};
+  bool warnings_unsupported_{false};
+  uint32_t fault_guard_ms_{0};
+
+  void poll_faults_();
+  void send_fault_read_request(bool warnings, bool retry);
+  void handle_fault_response(bool success, const uint8_t* payload, size_t len);
+#endif
 
   // Helper to send read requests
   void send_read_request(uint32_t register_addr);
-
-  // Track 0x09 alarm/warning response ordering (alarms polled before warnings)
-  bool next_09_is_warnings_{false};
 
   // Logging tag
   static constexpr const char* TAG = "alpha_hwr.telemetry";

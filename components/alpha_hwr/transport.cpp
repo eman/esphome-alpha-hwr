@@ -8,6 +8,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 #include "alloc_compat.h"  // format_hex_pretty; see the header for the version guard
+#include "codec.h"
 #include "frame_builder.h"
 #include "frame_parser.h"
 #include "response_match.h"
@@ -179,6 +180,15 @@ void Transport::loop() {
                    (unsigned) protocol::apdu_object_type(cmd.expect_type_high, cmd.expect_type_low_ver),
                    (unsigned) protocol::apdu_object_version(cmd.expect_type_low_ver),
                    now, cmd.timestamp_ms, cmd.timeout_ms);
+        } else if (cmd.packet.size() == 11 && cmd.packet[4] == protocol::CLASS_10 && cmd.packet[5] == 0x03) {
+          // A Class 10 GET with a three-byte address names the instance the
+          // reply omits. Alarms (88/0) and warnings (88/11) both answer 570 v1.
+          ESP_LOGW(TAG, "Command timeout awaiting type %u v%u for Object %u/%u "
+                        "(now=%" PRIu32 ", timestamp=%" PRIu32 ", timeout=%" PRIu32 ")",
+                   (unsigned) protocol::apdu_object_type(cmd.expect_type_high, cmd.expect_type_low_ver),
+                   (unsigned) protocol::apdu_object_version(cmd.expect_type_low_ver),
+                   (unsigned) cmd.packet[6], (unsigned) protocol::decode_uint16_be(cmd.packet.data(), 7),
+                   now, cmd.timestamp_ms, cmd.timeout_ms);
         } else {
           // This is the line #253 quoted as `Command timeout waiting for
           // Obj 55809 Sub 0` while a real bug was being chased. 0xDA01 is the
@@ -221,15 +231,15 @@ void Transport::loop() {
   }
 }
 
-void Transport::send_command(const std::vector<uint8_t>& packet, uint16_t expect_type_low_ver,
+void Transport::send_command(std::vector<uint8_t> packet, uint16_t expect_type_low_ver,
                              uint16_t expect_type_high, CommandCallback callback, uint32_t timeout_ms,
                              bool allow_register_read, bool expect_short_ack, bool quiet_timeout,
                              bool expect_short_read_refusal, bool require_object_reply) {
-  Command cmd;
-  cmd.packet = packet;
+  auto &cmd = this->command_queue_.emplace_back();
+  cmd.packet = std::move(packet);
   cmd.expect_type_low_ver = expect_type_low_ver;
   cmd.expect_type_high = expect_type_high;
-  cmd.callback = callback;
+  cmd.callback = std::move(callback);
   cmd.timeout_ms = timeout_ms;
   cmd.allow_register_read = allow_register_read;
   cmd.expect_short_ack = expect_short_ack;
@@ -237,7 +247,6 @@ void Transport::send_command(const std::vector<uint8_t>& packet, uint16_t expect
   cmd.expect_short_read_refusal = expect_short_read_refusal;
   cmd.require_object_reply = require_object_reply;
 
-  this->command_queue_.push_back(cmd);
   ESP_LOGV(TAG, "Command queued (queue size: %zu)", this->command_queue_.size());
 }
 
@@ -246,23 +255,11 @@ void Transport::send_apdu_command(const uint8_t* apdu, size_t apdu_len,
                                   CommandCallback callback, uint32_t timeout_ms,
                                   bool allow_register_read, bool expect_short_ack,
                                   bool quiet_timeout, bool expect_short_read_refusal, bool require_object_reply) {
-  // Sized to the protocol's maximum telegram, not to a round number. A GENIbus
-  // telegram is at most 259 bytes (App. Prog. Manual, "Short form technical
-  // specification"): start delimiter, length, DA, SA, up to MAX_PDU_LEN of PDU,
-  // and two CRC bytes. This was 256, three short of a legal frame, and
-  // build_geni_packet's guard was on what the length byte could hold rather
-  // than on what the protocol allows -- so between them a large APDU would have
-  // been built past the end of this array.
-  uint8_t packet_raw[protocol::MAX_TELEGRAM_LEN];
-  // build_geni_packet fills in the destination and source addresses (0xE7/0xF8)
-  size_t packet_len = protocol::build_geni_packet(
-      protocol::SERVICE_ID_HIGH, protocol::SOURCE_ADDRESS,
-      apdu, apdu_len, packet_raw);
-
-  if (packet_len == 0) {
-    // APDU too large to fit in a single GENI frame (build_geni_packet returns 0).
-    // Fail fast instead of queuing an empty command that would never be sent
-    // or matched, leaving the caller waiting until timeout.
+  // Build directly in the queued buffer. An oversized APDU gets a zero
+  // size before allocation and fails the callback without entering the queue.
+  std::vector<uint8_t> packet(protocol::geni_packet_size(apdu_len));
+  if (packet.empty() || protocol::build_geni_packet(protocol::SERVICE_ID_HIGH, protocol::SOURCE_ADDRESS,
+                                                    apdu, apdu_len, packet.data()) != packet.size()) {
     ESP_LOGE(TAG, "send_apdu_command: failed to build GENI frame (apdu_len=%zu)", apdu_len);
     if (callback) {
       callback(false, nullptr, 0);
@@ -270,9 +267,7 @@ void Transport::send_apdu_command(const uint8_t* apdu, size_t apdu_len,
     return;
   }
 
-  std::vector<uint8_t> packet(packet_raw, packet_raw + packet_len);
-  
-  this->send_command(packet, expect_type_low_ver, expect_type_high, callback, timeout_ms,
+  this->send_command(std::move(packet), expect_type_low_ver, expect_type_high, std::move(callback), timeout_ms,
                      allow_register_read, expect_short_ack, quiet_timeout,
                      expect_short_read_refusal, require_object_reply);
 }
@@ -740,10 +735,10 @@ void Transport::register_response_handler(uint16_t object_id, uint16_t sub_id, R
   PendingHandler handler;
   handler.object_id = object_id;
   handler.sub_id = sub_id;
-  handler.callback = callback;
+  handler.callback = std::move(callback);
   handler.timestamp_ms = now;
 
-  pending_handlers_.push_back(handler);
+  pending_handlers_.push_back(std::move(handler));
 
   ESP_LOGV(TAG, "Registered response handler for Object %d SubID %d (total pending: %d)",
            object_id, sub_id, pending_handlers_.size());
@@ -1094,9 +1089,10 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
   // the equality does not hold (issue #226). It is still called `opspec` below
   // because the matching logic keys off specific values of it.
   // ---------------------------------------------------------------------------
-  uint8_t opspec = data[5];
-  uint16_t packet_type_high = (data[6] << 8) | data[7];
-  uint16_t packet_type_low_ver = (data[8] << 8) | data[9];
+  const uint8_t opspec = data[5];
+  const uint16_t packet_type_high = (data[6] << 8) | data[7];
+  const uint16_t packet_type_low_ver = (data[8] << 8) | data[9];
+  const uint16_t type = protocol::apdu_object_type(packet_type_high, packet_type_low_ver);
 
   // Log incoming packets at verbose level when waiting for a command response
   if (this->state_ == State::AWAITING_RESPONSE && !this->command_queue_.empty()) {
@@ -1108,13 +1104,13 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
       ESP_LOGV(TAG, "[AWAITING] Packet received: len=%zu, Class=%02X, OpSpec=%02X, type %u v%u "
                     "(awaiting any reply of the queued class)",
                len, data[4], opspec,
-               (unsigned) protocol::apdu_object_type(packet_type_high, packet_type_low_ver),
+               (unsigned) type,
                (unsigned) protocol::apdu_object_version(packet_type_low_ver));
     } else {
       ESP_LOGV(TAG, "[AWAITING] Packet received: len=%zu, Class=%02X, OpSpec=%02X, type %u v%u "
                     "(awaiting type %u v%u)",
                len, data[4], opspec,
-               (unsigned) protocol::apdu_object_type(packet_type_high, packet_type_low_ver),
+               (unsigned) type,
                (unsigned) protocol::apdu_object_version(packet_type_low_ver),
                (unsigned) protocol::apdu_object_type(cmd.expect_type_high, cmd.expect_type_low_ver),
                (unsigned) protocol::apdu_object_version(cmd.expect_type_low_ver));
@@ -1124,7 +1120,6 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
   // Owned object replies belong only to an exact outstanding read. A late
   // reply must not answer a wildcard (DST) or a same-low-half type (history).
   if (data[4] == 0x0A) {
-    const uint16_t type = protocol::apdu_object_type(packet_type_high, packet_type_low_ver);
     if (std::find(owned_object_types_.begin(), owned_object_types_.end(), type) != owned_object_types_.end()) {
       const bool has_owner = this->state_ == State::AWAITING_RESPONSE && !this->command_queue_.empty() &&
           this->command_queue_.front().packet.size() > 4 && this->command_queue_.front().packet[4] == 0x0A &&
@@ -1164,114 +1159,26 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
       return false;  // Not Class 10 and not handled above, let it go to packet callback or discard
     }
     
-    // This IS a Class 10 response. Now check if it matches our expected Object/Sub ID
-    // Extract OpSpec
-    opspec = data[5];
-    
-    // The telemetry-response filter, and why it only guards wildcard commands.
-    //
-    // Byte 5 is the APDU body length, not an operation code (`byte5 ==
-    // total_len - 8` holds for all 24,233 CRC-valid inbound frames -- which is a
-    // statement that the corpus is single-APDU throughout, not that telegrams
-    // always are; see issue #226). Strictly it is a two-bit acknowledge over a
-    // six-bit length --
-    // the short-ACK branch above decodes both (issue #208) -- but no frame in
-    // that corpus has either acknowledge bit set, so across it byte 5 is a
-    // plain length. That is a statement about the corpus and not about the
-    // pump: the corpus is the phone app's traffic, in which nothing was
-    // refused.
-    // Either way this test does not ask "is this a register read". It asks
-    // "is this response's body 48, 43, 20, 46, 45 or 9 bytes". Four of the six
-    // really are telemetry reply sizes -- pairing the captured reads of the same
-    // five registers TelemetryService polls gives motor 0x30, flow/pressure
-    // 0x2B, temperature 0x14, alarms and warnings 0x09 -- but the correspondence
-    // is loose in both directions: 0x2E and 0x2D never appear at byte 5 in any
-    // captured frame of any class, and 0x13, which that switch does handle, is
-    // not on this list. So the list neither covers telemetry nor is limited
-    // to it.
-    //
-    // That makes it a usable heuristic and nothing more. It cannot be deleted:
-    // telemetry reads are queued as Class 10 wildcard commands (expect 0/0), so
-    // without it a telemetry reply satisfies whatever wildcard command happens
-    // to be at the head of the queue. And no discriminator can be recovered from
-    // the captures, because the phone app read the very same telemetry registers
-    // the same way we do -- Class 10 requests answered by Class 10 replies at
-    // exactly these lengths. Response class equals request class in 24,223 of
-    // 24,224 paired exchanges, so data[4] separates nothing here.
-    //
-    // But it must not outrank an exact type match. It used to run ahead of all
-    // matching, so a reply carrying exactly the type the command asked for was
-    // still discarded when its length collided -- the command then timed out
-    // with its answer already in hand. Event-log entries (20 bytes) hit this and
-    // were worked around at the call site with allow_register_read=true; cycle
-    // timestamps reply at 47 bytes with 45 and 46 both on the list.
-    //
-    // So: when the command names a type, that type is the discriminator and
-    // length gets no vote. Only wildcard commands, which have nothing else to
-    // match on, still need the guard.
-    bool is_register_read = (opspec == 0x30 || opspec == 0x2B || opspec == 0x14 ||
+    // Telemetry can arrive during a wildcard read (e.g. DST). The same
+    // type can have several lengths across versions, and fault arrays vary
+    // with the number of active faults. Leave these for the packet callback.
+    // Keep the legacy size guard for other unsolicited replies. Neither
+    // guard can veto a command that explicitly requested this type/version.
+    bool is_register_read = protocol::is_telemetry_type(type) ||
+                            (opspec == 0x30 || opspec == 0x2B || opspec == 0x14 ||
                              opspec == 0x2E || opspec == 0x2D || opspec == 0x09);
-    //
-    // Two notes on the condition below. It deliberately omits the
-    // `!cmd.expect_short_ack` term that the wildcard MATCH further down
-    // carries, so a 0/0 command with expect_short_ack set would be guarded as a
-    // wildcard without matching as one. Every awaited Class 10 SET is exactly
-    // that caller -- 0/0 with expect_short_ack (issues #248 and #253) -- and the
-    // behaviour is what they want: a Class 10 telemetry frame arriving while one
-    // waits is guarded here and falls through to the packet callback rather than
-    // being taken for its acknowledgement. Adding the term would change that, so
-    // it stays recorded rather than "fixed". And with the event-log workaround
-    // gone, nothing passes allow_register_read=true any more -- the parameter
-    // and its Command field are vestigial, kept because removing them is a
-    // separate change.
     bool wildcard_command = (cmd.expect_type_low_ver == 0x0000 && cmd.expect_type_high == 0x0000);
 
-     if (is_register_read && wildcard_command && !cmd.allow_register_read) {
-       // Telemetry register-read response answering nothing we can match by
-       // type. Let it fall through to the packet callback, which decodes it.
-       ESP_LOGV(TAG, "Class 10 register-read (body=%u bytes), skipping for wildcard command response",
-                (unsigned) opspec);
-       return false;
-     }
-    
-    // This is a Class 10 DataObject response. Extract Object/Sub IDs
-    // Frame structure depends on OpSpec!
-    // OpSpec 0x0E (Passive Notif): [SubH][SubL][ObjH][ObjL][Payload...]
-    // OpSpec 0x02 (Positive ACK):  [Obj(1 byte)][SubH][SubL][Payload...]
-    // Both the OpSpec 0x0E/0x01 case and every other case read the same two
-    // fields from the same offsets, so there is one body rather than two
-    // identical arms. There used to be an `opspec == 0x02` branch between them
-    // for a "Positive ACK" layout ([Obj(1)][SubH][SubL][payload at +9]); it is
-    // deleted because its premise is false, not because of any arithmetic
-    // problem:
-    //
-    //   - Byte 5 is the APDU body length in the response direction, not an
-    //     operation code, so `== 0x02` selects "a 10-byte frame" rather than a
-    //     packet format. Verified: `byte5 == total_len - 8` holds for all
-    //     24,233 CRC-valid inbound frames -- every one of which carries a single
-    //     APDU. On a multi-APDU telegram byte 5 is the first APDU's length and
-    //     the equality fails (issue #226).
-    //   - Zero of 21,720 captured Class 10 responses had byte 5 == 0x02, and a
-    //     10-byte frame cannot reach here anyway: the `len < 11` guard above
-    //     returns first. (An earlier version of this comment claimed the
-    //     branch underflowed at len == 10. It could not -- that guard makes
-    //     len >= 11 here, so its `len - 11` was never reachable, let alone
-    //     wrong. The branch was simply dead.)
-    if (len >= 10) {
-      packet_type_high = (data[6] << 8) | data[7];
-      packet_type_low_ver = (data[8] << 8) | data[9];
-    } else {
-      ESP_LOGV(TAG, "DataObject packet too short to extract type fields");
+    if (is_register_read && wildcard_command && !cmd.allow_register_read) {
+      ESP_LOGV(TAG, "Skipping type %u for wildcard command response", (unsigned) type);
       return false;
     }
-    
-    // Now check if this matches our expected Object/Sub ID
+
     bool matched = false;
     
-    // WILDCARD MATCH: If expect_type_low_ver == 0, accept ANY Class 10 packet
-    // This is used for Object 86 Sub 6 reads, which receive passive notifications (OpSpec 0x0E)
-    // Reference: Python base.py::match_class10_response only checks p[4] == 0x0A
-    if (cmd.expect_type_low_ver == 0x0000 && cmd.expect_type_high == 0x0000 && !cmd.expect_short_ack) {
+    // A SET waiting for a short acknowledgement also has a zero type
+    // expectation. Only a wildcard read can accept an object here.
+    if (wildcard_command && !cmd.expect_short_ack) {
       matched = true;
       ESP_LOGV(TAG, "Wildcard match: accepting any Class 10 packet (OpSpec=0x%02X, Obj=%d, Sub=%d)",
                opspec, packet_type_low_ver, packet_type_high);
@@ -1371,12 +1278,6 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
     return false;
   }
 
-  // Extract OpSpec to see what kind of response this is
-  opspec = data[5];
-
-  packet_type_low_ver = 0;
-  packet_type_high = 0;
-  
   // Only parse as DataObject format for non-register-read OpSpecs
   bool is_register_read = (opspec == 0x30 || opspec == 0x2B || opspec == 0x14 || 
                            opspec == 0x2E || opspec == 0x2D || opspec == 0x09);
@@ -1387,40 +1288,18 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
     return false;
   }
   
-  // Parse as DataObject format.
-  //
-  // NOTE: this path assigns the OTHER WAY ROUND from try_dispatch_response
-  // above -- bytes 6-7 land in the "low_ver" slot and 8-9 in "high", which is
-  // backwards relative to the wire layout documented there.
-  //
-  // Left exactly as it was, because the whole path is unreachable:
-  // register_response_handler() has no callers anywhere in the repo, so
-  // pending_handlers_ is always empty. Swapping the assignment to agree with
-  // the dispatch path leaves the suite green -- that is deadness, not
-  // coverage. Deleting the path is a reasonable follow-up; it is out of scope
-  // for a change about naming.
-  packet_type_low_ver = (data[6] << 8) | data[7];
-  packet_type_high = (data[8] << 8) | data[9];
-
-  // The three log lines in this path are relabelled for the reason in issue
-  // #281 -- `Object %d SubID %d` named neither, and the numbers were not a type
-  // either. Note the decode below reads the two slots in the OPPOSITE order to
-  // the dispatch path, because this path fills them in the opposite order: here
-  // `packet_type_low_ver` holds bytes 6-7 (TypeH) and `packet_type_high` holds
-  // bytes 8-9 ((TypeL << 8) | Version). The assignment is left alone per the
-  // note above; only what is printed changes.
-  const uint16_t handler_type =
-      protocol::apdu_object_type(packet_type_low_ver, packet_type_high);
-  const uint8_t handler_version = protocol::apdu_object_version(packet_type_high);
+  // The legacy handler API matches object_id against bytes 6-7 and
+  // sub_id against bytes 8-9. Keep that ordering for registered handlers.
+  const uint8_t handler_version = protocol::apdu_object_version(packet_type_low_ver);
 
   ESP_LOGV(TAG, "DataObject response: OpSpec=0x%02X, type %u v%u (checking %d handlers)",
-           opspec, (unsigned) handler_type, (unsigned) handler_version,
+           opspec, (unsigned) type, (unsigned) handler_version,
            pending_handlers_.size());
 
   // Search for matching handler
   for (auto it = pending_handlers_.begin(); it != pending_handlers_.end(); ++it) {
-    if (it->object_id == packet_type_low_ver && it->sub_id == packet_type_high) {
-      ESP_LOGV(TAG, "Response handler matched for type %u v%u", (unsigned) handler_type,
+    if (it->object_id == packet_type_high && it->sub_id == packet_type_low_ver) {
+      ESP_LOGV(TAG, "Response handler matched for type %u v%u", (unsigned) type,
                (unsigned) handler_version);
 
       // Invoke callback with payload (protocol header has already been stripped earlier in try_dispatch_response())
@@ -1437,7 +1316,7 @@ bool Transport::try_dispatch_response(const uint8_t* data, size_t len) {
     }
   }
 
-  ESP_LOGV(TAG, "No matching response handler for type %u v%u", (unsigned) handler_type,
+  ESP_LOGV(TAG, "No matching response handler for type %u v%u", (unsigned) type,
            (unsigned) handler_version);
   return false;  // No matching handler found
 }

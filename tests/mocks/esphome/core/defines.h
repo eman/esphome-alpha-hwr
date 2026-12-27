@@ -11,7 +11,9 @@
 #endif
 #define USE_SENSOR
 #define USE_BINARY_SENSOR
+#ifndef USE_TEXT_SENSOR
 #define USE_TEXT_SENSOR
+#endif
 
 // The API bridge's three gates. Without these, api_bridge.h compiles the whole
 // file out: it sat in test_component_wiring's link line producing an empty

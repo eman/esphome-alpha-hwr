@@ -202,3 +202,31 @@ anywhere. The votes were replaced rather than retuned.
 4. If the feature *writes* to the pump, add it as a `WriteCommand` in the
    operation layer (wire steps + confirm comparator + host test) rather than
    as a standalone write path — see AGENTS.md §9.
+
+## Telemetry reply routing
+
+`TelemetryService` routes Class 10 replies by object type and supported version:
+256 v1/v2/v3 (motor), 565 v2 (flow/head), 534 v1/v2 (temperature), and 303 v1
+(control status). `parse_class10_object()` validates CRC, both acknowledgements,
+APDU boundaries and declared object size before returning a body view. The APDU
+head's low six bits give the byte count. Motor, flow and temperature decoders
+take the body pointer and declared size directly. Add a version to the switch
+only after verifying the field layout. Transport leaves these types available
+to the packet callback even during a wildcard request. An exact match for an
+awaited command still takes precedence.
+
+Alarms and warnings both return type 570 v1 (`FaultsByArrayExtended`). Only
+the outstanding request distinguishes 88/0 from 88/11. The service reads
+configured instances sequentially with `send_class10_object_read()`. A valid
+empty array clears that sensor. A malformed array preserves its last value.
+Only the primary code in each four-byte code/subcode record is published.
+
+After a timeout, malformed array or ambiguous refusal, the service waits out
+Transport's 500 ms late-reply window and retries that instance alone. If the
+retry fails, subsequent polls alternate between configured instances, always
+waiting out the window. This keeps one failure from blocking both sensors.
+After a successful retry it allows another window for a second reply to drain.
+This uses the same timing assumption as Transport. The wire carries no sequence
+number to distinguish arbitrarily late replies. An Unknown Data Item refusal
+naming object 88 disables only the requested instance until reconnect.
+Energy and other telemetry keep their own polling schedules.

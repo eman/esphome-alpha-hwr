@@ -40,6 +40,16 @@
 
 ### Changed
 
+- Class 10 object read timeout warnings now include the requested object and
+  sub-ID, distinguishing alarms (88/0) from warnings (88/11) even though both
+  return type 570 v1.
+
+- Transport now moves newly built packets and callbacks into the command
+  queue, reducing heap allocations during polling and writes. Callers that
+  reuse a packet still get an independent queued copy. Frames are built
+  directly in the queue's packet buffer, eliminating a 259-byte temporary
+  stack buffer. Telemetry snapshots group validity flags to reduce padding.
+
 - **The examples authenticate OTA with `ota: encryption:` instead of an
   `ota_password`.** The standalone `dhw_demand` recipe in the README, which
   had no OTA authentication, now does the same. ESPHome 2026.12 warns that a password beside a static API key
@@ -58,6 +68,12 @@
   starts, not power cycles; the pump has a separate power-up counter.
 
 ### Fixed
+
+- Route telemetry by Class 10 object type and version. Validate both
+  acknowledgements and decode only the declared object body. Wildcard reads
+  leave telemetry for the sensor that owns it, including older pump layouts.
+  Poll only configured alarm and warning sensors, one at a time. Transient
+  failures now retry without reconnecting or clearing the last fault codes.
 
 - Motor-state fields no longer decode the trailing CRC as part of a truncated
   float. All fields use the same payload bounds.

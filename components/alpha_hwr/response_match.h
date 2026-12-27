@@ -18,6 +18,19 @@ namespace esphome {
 namespace alpha_hwr {
 namespace protocol {
 
+// Class 10 types routed by TelemetryService. A wildcard must leave even an
+// unfamiliar version for the service to accept or reject on its own terms.
+constexpr uint16_t TYPE_MOTOR_STATE = 256;
+constexpr uint16_t TYPE_FLOW_PRESSURE = 565;
+constexpr uint16_t TYPE_MEDIA_TEMPERATURE = 534;
+constexpr uint16_t TYPE_OPERATION_STATUS = 303;
+constexpr uint16_t TYPE_FAULTS = 570;
+
+inline bool is_telemetry_type(uint16_t type) {
+  return type == TYPE_MOTOR_STATE || type == TYPE_FLOW_PRESSURE || type == TYPE_MEDIA_TEMPERATURE ||
+         type == TYPE_OPERATION_STATUS || type == TYPE_FAULTS;
+}
+
 /// GENI class bytes that use a packet structure distinct from Class 10
 /// DataObjects, and are therefore matched by class byte alone under a wildcard.
 constexpr uint8_t CLASS_2_MEASURED_DATA = 0x02;

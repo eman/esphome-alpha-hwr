@@ -212,7 +212,7 @@ class Transport {
     ///
     /// Opt-in, and that is the whole design. #279 tried this as an unconditional
     /// branch and a skeptic pass reproduced three failures, the disqualifying
-    /// one being that TelemetryService queues its five Class 10 reads with NO
+    /// one being that TelemetryService queues its motor, flow and temperature reads with NO
     /// callback: they never enter AWAITING_RESPONSE, never record a reply debt,
     /// and a refusal to one of them arrives orphaned while the next read is in
     /// flight -- so the branch completed an innocent read as a failure, and did
@@ -302,13 +302,13 @@ class Transport {
    * and sub-id (91/430, 91/421) for a workaround branch that matches on what
    * was asked for. Those are the exception, and they are commented at the site.
    *
-   * @param packet The complete GENI packet to send
+   * @param packet Complete GENI packet. Move a disposable buffer into the queue to avoid a copy.
    * @param expect_type_low_ver (TypeL << 8) | Version of the expected reply; 0 for any
    * @param expect_type_high TypeH of the expected reply; 0 for any
    * @param callback Called when command completes or times out
    * @param timeout_ms How long to wait for response
    */
-  void send_command(const std::vector<uint8_t>& packet, uint16_t expect_type_low_ver = 0,
+  void send_command(std::vector<uint8_t> packet, uint16_t expect_type_low_ver = 0,
                     uint16_t expect_type_high = 0, CommandCallback callback = nullptr,
                     uint32_t timeout_ms = 3000, bool allow_register_read = false,
                     bool expect_short_ack = false, bool quiet_timeout = false,

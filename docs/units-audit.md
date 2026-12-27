@@ -22,23 +22,26 @@ statistics** apply explicit conversion factors, all hardcoded and listed below.
 
 ## Telemetry (raw physical floats — no scaling)
 
+Offsets are in bytes from the start of the validated Class 10 object body
+(byte 13 of the complete frame).
+
 | Entity | Unit | Decode | Confirmed against |
 |---|---|---|---|
-| Flow Rate | m³/h | `telemetry_decoder.cpp` `decode_flow_pressure_response` off 37 | `telemetry_decoder.py:608-609` (float m³/h, no ×3600) |
-| Head | **m** | same, off 41 | `telemetry_decoder.py:613` (float m) |
-| Inlet Pressure | bar | same, off 45 | `telemetry_decoder.py:230` |
-| Power | W | `decode_motor_state_response` off 25 | reference float layout |
-| Motor Speed | RPM | same, off 33 | reference (raw float, **not** unit-index ×100) |
-| AC / DC Voltage | V | same, off 13 / 17 | reference |
-| Motor Current | A | same, off 21 | reference |
-| Water / PCB / Control-box Temp | °C | `decode_temperature_response` off 13 / 17 / 21 | `telemetry_decoder.py:283-295` (float °C, no deci-K/offset) |
+| Flow Rate | m³/h | `telemetry_decoder.cpp` `decode_flow_pressure_response` off 24 | `telemetry_decoder.py:608-609` (float m³/h, no ×3600) |
+| Head | **m** | same, off 28 | `telemetry_decoder.py:613` (float m) |
+| Inlet Pressure | bar | same, off 32 | `telemetry_decoder.py:230` |
+| Power | W | `decode_motor_state_response` off 12 | reference float layout |
+| Motor Speed | RPM | same, off 20 | reference (raw float, **not** unit-index ×100) |
+| AC / DC Voltage | V | same, off 0 / 4 | reference |
+| Motor Current | A | same, off 8 | reference |
+| Water / PCB / Control-box Temp | °C | `decode_temperature_response` off 0 / 4 / 8 | `telemetry_decoder.py:283-295` (float °C, no deci-K/offset) |
 
 Additional diagnostics (GENI profile 52/7, checked against reassembled,
-CRC-valid HWR captures; offsets below are from the full response frame):
+CRC-valid HWR captures):
 
 | Entity | Unit | Decode | Evidence |
 | --- | --- | --- | --- |
-| DC Power | W | Motor-state float at 29 | ProtectedMotorStateDetails.dc_power_consumption, unitIndex 7 (W); running samples 10.075836 and 10.469604 W |
+| DC Power | W | Motor-state float at body 16 | ProtectedMotorStateDetails.dc_power_consumption, unitIndex 7 (W); running samples 10.075836 and 10.469604 W |
 | Power-on Hours | h | Statistics uint32 at body 24 ÷ 3600 | OperationHistoryPump.power_on_time; includes stopped periods |
 
 Captured and synthetic DC power vectors are tested by

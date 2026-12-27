@@ -4,6 +4,7 @@
 #include <string>
 #include <algorithm>
 #include <functional>
+#include <utility>
 #include "fixture_crc.h"
 #include "../components/alpha_hwr/transport.h"
 #include "../components/alpha_hwr/frame_builder.h"
@@ -202,6 +203,39 @@ void test_missing_write_callback_drops_the_command() {
               "the command is failed rather than queued forever against a null writer");
 }
 
+void test_queued_packet_ownership() {
+  esphome::alpha_hwr::core::Transport transport;
+  std::vector<uint8_t> packet(11, 0xAA);
+  const uint8_t *buffer = packet.data();
+  bool reused = false;
+  int failures = 0;
+  transport.set_write_callback([&](const uint8_t *data, size_t len) {
+    reused = data == buffer && len == 11;
+    return false;
+  });
+  transport.send_command(std::move(packet), 0, 0, [&](bool ok, const uint8_t *, size_t) {
+    if (!ok) failures++;
+  });
+  mock_millis += 51;
+  transport.loop();
+  TEST_ASSERT(reused, "A moved packet reaches the writer without another buffer allocation");
+  TEST_ASSERT(failures == 1, "The queued callback survives the move and receives the write failure once");
+}
+
+void test_registered_handler_header_order() {
+  esphome::alpha_hwr::core::Transport transport;
+  // Type 303 v1 has header words 0x0001 and 0x2F01, in that order on the wire.
+  int calls = 0;
+  transport.register_response_handler(0x0001, 0x2F01, [&](const uint8_t *data, size_t len) {
+    if (len == 10 && data[2] == 7 && data[3] == 2) calls++;
+  });
+  auto reply = with_crc({0x24, 18, 0xF8, 0xE7, 10, 14, 0, 1, 0x2F, 1,
+                         0, 0, 7, 2, 0, 2, 0, 0, 0, 0, 0, 0});
+  transport.on_notification(reply.data(), reply.size());
+  transport.on_notification(reply.data(), reply.size());
+  TEST_ASSERT(calls == 1, "Registered handler matches the wire order once and receives the size-prefixed body");
+}
+
 void test_transport_chunking() {
   std::cout << "\n=== Testing Transport BLE Chunking ===" << std::endl;
   esphome::alpha_hwr::core::Transport transport;
@@ -215,12 +249,15 @@ void test_transport_chunking() {
   // Create a 53-byte payload (e.g. Schedule write packet)
   std::vector<uint8_t> large_packet(53, 0xAA);
   transport.send_command(large_packet);
+  TEST_ASSERT(large_packet.size() == 53, "A caller can reuse its packet after sending an lvalue");
+  large_packet.assign(53, 0xBB);
 
   // Tick 1: Advance time by 50ms so pacing allows the first chunk, then loop
   mock_millis += 50;
   transport.loop();
   TEST_ASSERT(sent_chunks.size() == 1, "First chunk sent immediately after initial pacing");
   TEST_ASSERT(sent_chunks[0].size() == 20, "First chunk is exactly 20 bytes");
+  TEST_ASSERT(sent_chunks[0] == std::vector<uint8_t>(20, 0xAA), "Later caller edits leave queued bytes intact");
 
   // Tick 2 (no time passed): Should NOT send second chunk yet due to 50ms pacing
   transport.loop();
@@ -1701,45 +1738,45 @@ void test_the_reply_debt_is_paid_down_and_expires() {
   }
 }
 
-// ── An APDU larger than a telegram is refused, not built past the buffer ────
-// The size ceilings are the protocol's: a telegram is at most 259 bytes and its
-// PDU at most 253 (App. Prog. Manual, "Short form technical specification").
-// build_geni_packet used to test `length > 255` instead -- the widest value the
-// length byte can hold -- and a frame is `length + 4` bytes, so an accepted
-// length of 255 wrote 259 bytes into the 256-byte buffer send_apdu_command
-// declared. Nothing built an APDU that large, which is why it survived; the
-// ceiling sitting above the buffer is the defect either way.
-//
-// Driven through send_apdu_command because that is where the buffer lives. ASan
-// is what makes the oversize case an assertion about memory and not just about
-// a return value -- the suite runs under it in CI.
+// The outbound builder caps DA + SA + APDU at 253 bytes. Exercise both
+// sides of the limit through the queue, including the CRC on the last chunk.
 void test_an_oversize_apdu_is_refused() {
-  std::cout << "\n=== An APDU too large for a telegram is refused ===" << std::endl;
+  std::cout << "\n=== Outbound APDU size limits ===" << std::endl;
   esphome::alpha_hwr::core::Transport transport;
-  int writes = 0;
-  transport.set_write_callback([&](const uint8_t *, size_t) -> bool { writes++; return true; });
+  std::vector<uint8_t> sent;
+  transport.set_write_callback([&](const uint8_t *data, size_t len) {
+    sent.insert(sent.end(), data, data + len);
+    return true;
+  });
 
-  // One byte past what a PDU may carry: DA + SA + APDU must fit MAX_PDU_LEN.
-  std::vector<uint8_t> too_big(esphome::alpha_hwr::protocol::MAX_PDU_LEN - 1, 0xAA);
-  int cb_calls = 0;
-  bool cb_success = true;
-  transport.send_apdu_command(too_big.data(), too_big.size(), 0, 0,
-                              [&](bool ok, const uint8_t *, size_t) { cb_calls++; cb_success = ok; });
-  TEST_ASSERT(cb_calls == 1 && !cb_success,
-              "the caller is told immediately rather than waiting out a timeout for a "
-              "command that was never queued");
-  transport.loop();
-  TEST_ASSERT(writes == 0, "and nothing reached the wire");
+  std::vector<uint8_t> too_big(252, 0xAA);
+  for (size_t len : {too_big.size(), SIZE_MAX}) {
+    int calls = 0;
+    bool failed = false;
+    transport.send_apdu_command(too_big.data(), len, 0, 0, [&](bool ok, const uint8_t *data, size_t size) {
+      calls++;
+      failed = !ok && data == nullptr && size == 0;
+    });
+    TEST_ASSERT(calls == 1 && failed, "oversize APDU fails immediately, even if adding the header would wrap");
+    transport.loop();
+    TEST_ASSERT(sent.empty(), "nothing reached the wire");
+  }
 
-  // The largest APDU that IS legal still builds, and its telegram is longer than
-  // the 256 bytes the buffer used to be -- which is the case that overflowed.
-  std::vector<uint8_t> biggest(esphome::alpha_hwr::protocol::MAX_PDU_LEN - 2, 0xBB);
-  cb_calls = 0;
-  transport.send_apdu_command(biggest.data(), biggest.size(), 0, 0,
-                              [&](bool, const uint8_t *, size_t) { cb_calls++; });
-  TEST_ASSERT(cb_calls == 0, "the largest legal APDU is accepted, not refused");
+  // The largest accepted telegram spans several BLE writes.
+  std::vector<uint8_t> biggest(251, 0xBB);
+  std::vector<uint8_t> expected = {0x27, 253, 0xE7, 0xF8};
+  expected.insert(expected.end(), biggest.begin(), biggest.end());
+  expected.resize(expected.size() + 2);
+  transport.send_apdu_command(biggest.data(), biggest.size(), 0, 0, nullptr);
   for (int i = 0; i < 40; i++) { mock_millis += 20; transport.loop(); }
-  TEST_ASSERT(writes > 0, "and it is sent");
+  TEST_ASSERT(sent == with_crc(expected), "all 257 bytes including the header and CRC are sent in order");
+
+  using esphome::alpha_hwr::protocol::build_geni_packet;
+  std::vector<uint8_t> empty(6, 0);
+  TEST_ASSERT(build_geni_packet(0xE7, 0xF8, nullptr, 1, empty.data()) == 0 && empty[0] == 0,
+              "a missing payload is refused before writing the header");
+  TEST_ASSERT(build_geni_packet(0xE7, 0xF8, nullptr, 0, empty.data()) == empty.size() &&
+              empty == with_crc({0x27, 2, 0xE7, 0xF8, 0, 0}), "an empty APDU still builds a complete frame");
 }
 
 void test_a_refused_class10_write_reports_failure() {
@@ -2062,6 +2099,8 @@ void test_an_undeclared_class10_set_is_not_handed_a_short_ack() {
 }
 
 int main() {
+  test_queued_packet_ownership();
+  test_registered_handler_header_order();
   test_reassembly_continuation_0x24();
   test_reassembly_continuation_0x27();
   test_reassembly_stale_partial_recovers();

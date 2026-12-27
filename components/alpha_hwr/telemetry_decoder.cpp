@@ -48,80 +48,76 @@ EnergyTelemetry decode_energy_payload(const uint8_t* payload, size_t len) {
   return result;
 }
 
-MotorStateTelemetry decode_motor_state_response(const uint8_t* data, size_t len) {
+MotorStateTelemetry decode_motor_state_response(const uint8_t* body, size_t len) {
   MotorStateTelemetry result;
-  // Callers pass the complete response frame; fields must not consume its CRC.
-  if (len < 2) return result;
-  len -= 2;
   
-  // Motor state response: floats start at offset 13
   // Float array layout:
-  // [0] = Voltage AC (V) at offset 13
-  // [1] = Voltage DC (V) at offset 17
-  // [2] = Current (A) at offset 21
-  // [3] = Power (W) at offset 25
-  // [4] = DC power (W) at offset 29
-  // [5] = Speed (RPM) at offset 33
-  // [6] = Converter temp (°C) at offset 37; NaN in the captured HWR replies
-  // [7-8] = Inverter/aux temp at offsets 41/45; NaN/zero in all 42 HWR replies, not exposed
-  
-  // AC voltage (offset 13, float[0])
-  if (len >= 17) {
-    float voltage_ac = decode_float_be(data, 13);
+  // [0] = Voltage AC (V) at offset 0
+  // [1] = Voltage DC (V) at offset 4
+  // [2] = Current (A) at offset 8
+  // [3] = Power (W) at offset 12
+  // [4] = DC power (W) at offset 16
+  // [5] = Speed (RPM) at offset 20
+  // [6] = Converter temp (°C) at offset 24; NaN in the captured HWR replies
+  // [7-8] = Inverter/aux temp at offsets 28/32; NaN/zero in all 42 HWR replies, not exposed
+
+  // AC voltage (offset 0, float[0])
+  if (len >= 4) {
+    float voltage_ac = decode_float_be(body, 0);
     if (!std::isnan(voltage_ac) && voltage_ac >= 0 && voltage_ac <= 500) {
       result.has_voltage_ac = true;
       result.voltage_ac_v = voltage_ac;
     }
   }
   
-  // DC voltage (offset 17, float[1])
-  if (len >= 21) {
-    float voltage_dc = decode_float_be(data, 17);
+  // DC voltage (offset 4, float[1])
+  if (len >= 8) {
+    float voltage_dc = decode_float_be(body, 4);
     if (!std::isnan(voltage_dc) && voltage_dc >= 0 && voltage_dc <= 500) {
       result.has_voltage_dc = true;
       result.voltage_dc_v = voltage_dc;
     }
   }
   
-  // Current (offset 21, float[2])
-  if (len >= 25) {
-    float current = decode_float_be(data, 21);
+  // Current (offset 8, float[2])
+  if (len >= 12) {
+    float current = decode_float_be(body, 8);
     if (!std::isnan(current) && current >= 0 && current <= 50) {
       result.has_current = true;
       result.current_a = current;
     }
   }
   
-  // Power (offset 25, float[3])
-  if (len >= 29) {
-    float power = decode_float_be(data, 25);
+  // Power (offset 12, float[3])
+  if (len >= 16) {
+    float power = decode_float_be(body, 12);
     if (!std::isnan(power) && power >= 0 && power <= 1000) {
       result.has_power = true;
       result.power_w = power;
     }
   }
   
-  // DC power (offset 29, float[4])
-  if (len >= 33) {
-    float power = decode_float_be(data, 29);
+  // DC power (offset 16, float[4])
+  if (len >= 20) {
+    float power = decode_float_be(body, 16);
     if (std::isfinite(power) && power >= 0 && power <= 1000) {
       result.has_dc_power = true;
       result.dc_power_w = power;
     }
   }
 
-  // Speed/RPM (offset 33, float[5])
-  if (len >= 37) {
-    float rpm = decode_float_be(data, 33);
+  // Speed/RPM (offset 20, float[5])
+  if (len >= 24) {
+    float rpm = decode_float_be(body, 20);
     if (!std::isnan(rpm) && rpm >= 0 && rpm <= 10000) {
       result.has_speed = true;
       result.speed_rpm = rpm;
     }
   }
   
-  // Converter temperature (offset 37, float[6])
-  if (len >= 41) {
-    float temp = decode_float_be(data, 37);
+  // Converter temperature (offset 24, float[6])
+  if (len >= 28) {
+    float temp = decode_float_be(body, 24);
     // Allow NaN for temperature - it means sensor not available
     if (std::isnan(temp) || (temp >= -20 && temp <= 120)) {
       result.has_converter_temp = true;
@@ -132,39 +128,38 @@ MotorStateTelemetry decode_motor_state_response(const uint8_t* data, size_t len)
   return result;
 }
 
-FlowPressureTelemetry decode_flow_pressure_response(const uint8_t* data, size_t len) {
+FlowPressureTelemetry decode_flow_pressure_response(const uint8_t* body, size_t len) {
   FlowPressureTelemetry result;
   
-  // Flow/pressure response: floats start at offset 13
   // Float array layout:
   // [0-4] = Reserved/unknown
-  // [5] = Differential temperature at offset 33; NaN in all 112 HWR replies, not exposed
-  // [6] = Flow rate (m³/h) at offset 37
-  // [7] = Head pressure (m) at offset 41
-  // [8] = Inlet pressure (bar) at offset 45 - often NaN
-  // [9] = Outlet pressure (bar) at offset 49 - often NaN
-  
-  // Flow rate (offset 37, float[6])
-  if (len >= 41) {
-    float flow = decode_float_be(data, 37);
+  // [5] = Differential temperature at offset 20; NaN in all 112 HWR replies, not exposed
+  // [6] = Flow rate (m³/h) at offset 24
+  // [7] = Head pressure (m) at offset 28
+  // [8] = Inlet pressure (bar) at offset 32 - often NaN
+  // [9] = Outlet pressure (bar) at offset 36 - often NaN
+
+  // Flow rate (offset 24, float[6])
+  if (len >= 28) {
+    float flow = decode_float_be(body, 24);
     if (!std::isnan(flow) && flow >= 0 && flow <= 100) {
       result.has_flow = true;
       result.flow_m3h = flow;
     }
   }
   
-  // Head (offset 41, float[7])
-  if (len >= 45) {
-    float head = decode_float_be(data, 41);
+  // Head (offset 28, float[7])
+  if (len >= 32) {
+    float head = decode_float_be(body, 28);
     if (!std::isnan(head) && head >= 0 && head <= 50) {
       result.has_head = true;
       result.head_m = head;
     }
   }
   
-  // Inlet pressure (offset 45, float[8]) - may be NaN
-  if (len >= 49) {
-    float inlet_pressure = decode_float_be(data, 45);
+  // Inlet pressure (offset 32, float[8]) - may be NaN
+  if (len >= 36) {
+    float inlet_pressure = decode_float_be(body, 32);
     // Allow NaN for pressure sensors
     if (std::isnan(inlet_pressure) || (inlet_pressure >= 0 && inlet_pressure <= 20)) {
       result.has_inlet_pressure = true;
@@ -172,9 +167,9 @@ FlowPressureTelemetry decode_flow_pressure_response(const uint8_t* data, size_t 
     }
   }
   
-  // Outlet pressure (offset 49, float[9]) - may be NaN
-  if (len >= 53) {
-    float outlet_pressure = decode_float_be(data, 49);
+  // Outlet pressure (offset 36, float[9]) - may be NaN
+  if (len >= 40) {
+    float outlet_pressure = decode_float_be(body, 36);
     // Allow NaN for pressure sensors
     if (std::isnan(outlet_pressure) || (outlet_pressure >= 0 && outlet_pressure <= 20)) {
       result.has_outlet_pressure = true;
@@ -185,36 +180,35 @@ FlowPressureTelemetry decode_flow_pressure_response(const uint8_t* data, size_t 
   return result;
 }
 
-TemperatureTelemetry decode_temperature_response(const uint8_t* data, size_t len) {
+TemperatureTelemetry decode_temperature_response(const uint8_t* body, size_t len) {
   TemperatureTelemetry result;
   
-  // Temperature response: floats start at offset 13
   // Float array layout:
-  // [0] = Media temperature (°C) at offset 13
-  // [1] = PCB temperature (°C) at offset 17
-  // [2] = Control box temperature (°C) at offset 21
+  // [0] = Media temperature (°C) at offset 0
+  // [1] = PCB temperature (°C) at offset 4
+  // [2] = Control box temperature (°C) at offset 8
   
-  // Media temperature (offset 13, float[0])
-  if (len >= 17) {
-    float temp = decode_float_be(data, 13);
+  // Media temperature (offset 0, float[0])
+  if (len >= 4) {
+    float temp = decode_float_be(body, 0);
     if (!std::isnan(temp) && temp >= -20 && temp <= 100) {
       result.has_media_temp = true;
       result.media_temperature_c = temp;
     }
   }
   
-  // PCB temperature (offset 17, float[1])
-  if (len >= 21) {
-    float temp = decode_float_be(data, 17);
+  // PCB temperature (offset 4, float[1])
+  if (len >= 8) {
+    float temp = decode_float_be(body, 4);
     if (!std::isnan(temp) && temp >= -20 && temp <= 150) {
       result.has_pcb_temp = true;
       result.pcb_temperature_c = temp;
     }
   }
   
-  // Control box temperature (offset 21, float[2])
-  if (len >= 25) {
-    float temp = decode_float_be(data, 21);
+  // Control box temperature (offset 8, float[2])
+  if (len >= 12) {
+    float temp = decode_float_be(body, 8);
     if (!std::isnan(temp) && temp >= -20 && temp <= 150) {
       result.has_control_box_temp = true;
       result.control_box_temperature_c = temp;
@@ -224,160 +218,28 @@ TemperatureTelemetry decode_temperature_response(const uint8_t* data, size_t len
   return result;
 }
 
-AlarmWarningTelemetry decode_alarms_warnings_response(const uint8_t* data, size_t len, uint8_t opspec) {
-  AlarmWarningTelemetry result;
-  
-  // OpSpec 0x09: Active Query Response format
-  // - Bytes 13+: Array of uint16 codes (big-endian)
-  // 
-  // OpSpec 0x13: Read Response format
-  // - Bytes 10+: Array of uint16 codes (big-endian)
-  
-  size_t start_offset = (opspec == 0x09) ? 13 : 10;
-  if (len < 2 || len <= start_offset + 1) {
-    return result;
+bool decode_faults_payload(const uint8_t* payload, size_t len, AlarmWarningTelemetry& faults) {
+  if (payload == nullptr || len < 5) {
+    return false;
   }
-  size_t payload_end = len - 2;  // Exclude CRC bytes at end.
-  if (payload_end <= start_offset) {
-    return result;
+  const uint32_t object_size = decode_uint24_be(payload);
+  if (object_size != len - 3) {
+    return false;
   }
-  
-  // Parse uint16 array (big-endian)
-  for (size_t i = start_offset; i + 1 < payload_end; i += 2) {
-    uint16_t code = (data[i] << 8) | data[i + 1];
-    if (code != 0) {  // Filter out zero codes (mean "no alarm/warning")
-      result.codes.push_back(code);
-    }
+  const uint16_t count = decode_uint16_be(payload, 3);
+  if (object_size != 2 + static_cast<size_t>(count) * 4) {
+    return false;
   }
-  
-  return result;
-}
 
-MotorStateTelemetry decode_passive_motor_state(const uint8_t* data, size_t len) {
-  MotorStateTelemetry result;
-  
-  // Passive notification motor state (OpSpec 0x0E, Obj 87, Sub 69)
-  // Legacy streaming format:
-  // - Offset 10: Voltage (float)
-  // - Offset 18: Current (float)  
-  // - Offset 26: Power (float)
-  // - Offset 30: RPM (float)
-  // - Offset 34: Converter temp (float)
-  
-  // Voltage (offset 10)
-  if (len >= 14) {
-    float voltage = decode_float_be(data, 10);
-    if (!std::isnan(voltage) && voltage >= 0 && voltage <= 500) {
-      result.has_voltage_ac = true;
-      result.voltage_ac_v = voltage;
+  faults.codes.clear();
+  faults.codes.reserve(count);
+  for (size_t i = 0; i < count; i++) {
+    const uint16_t code = decode_uint16_be(payload, 5 + 4 * i);
+    if (code != 0) {
+      faults.codes.push_back(code);
     }
   }
-  
-  // Current (offset 18)
-  if (len >= 22) {
-    float current = decode_float_be(data, 18);
-    if (!std::isnan(current) && current >= 0 && current <= 50) {
-      result.has_current = true;
-      result.current_a = current;
-    }
-  }
-  
-  // Power (offset 26)
-  if (len >= 30) {
-    float power = decode_float_be(data, 26);
-    if (!std::isnan(power) && power >= 0 && power <= 1000) {
-      result.has_power = true;
-      result.power_w = power;
-    }
-  }
-  
-  // RPM (offset 30)
-  if (len >= 34) {
-    float rpm = decode_float_be(data, 30);
-    if (!std::isnan(rpm) && rpm >= 0 && rpm <= 10000) {
-      result.has_speed = true;
-      result.speed_rpm = rpm;
-    }
-  }
-  
-  // Converter temperature (offset 34)
-  if (len >= 38) {
-    float temp = decode_float_be(data, 34);
-    if (std::isnan(temp) || (temp >= -20 && temp <= 120)) {
-      result.has_converter_temp = true;
-      result.converter_temperature_c = temp;
-    }
-  }
-  
-  return result;
-}
-
-FlowPressureTelemetry decode_passive_flow_pressure(const uint8_t* data, size_t len) {
-  FlowPressureTelemetry result;
-  
-  // Passive notification flow/pressure (OpSpec 0x0E, Obj 93, Sub 290)
-  // Legacy streaming format:
-  // - Offset 10: Flow (float)
-  // - Offset 14: Head (float)
-  
-  // Flow (offset 10)
-  if (len >= 14) {
-    float flow = decode_float_be(data, 10);
-    if (!std::isnan(flow) && flow >= 0 && flow <= 100) {
-      result.has_flow = true;
-      result.flow_m3h = flow;
-    }
-  }
-  
-  // Head (offset 14)
-  if (len >= 18) {
-    float head = decode_float_be(data, 14);
-    if (!std::isnan(head) && head >= 0 && head <= 50) {
-      result.has_head = true;
-      result.head_m = head;
-    }
-  }
-  
-  return result;
-}
-
-TemperatureTelemetry decode_passive_temperature(const uint8_t* data, size_t len) {
-  TemperatureTelemetry result;
-  
-  // Passive notification temperature (OpSpec 0x0E, Obj 93, Sub 300)
-  // Legacy streaming format:
-  // - Offset 10: Media temp (float)
-  // - Offset 14: PCB temp (float)
-  // - Offset 18: Control box temp (float)
-  
-  // Media temperature (offset 10)
-  if (len >= 14) {
-    float temp = decode_float_be(data, 10);
-    if (!std::isnan(temp) && temp >= -20 && temp <= 100) {
-      result.has_media_temp = true;
-      result.media_temperature_c = temp;
-    }
-  }
-  
-  // PCB temperature (offset 14)
-  if (len >= 18) {
-    float temp = decode_float_be(data, 14);
-    if (!std::isnan(temp) && temp >= -20 && temp <= 150) {
-      result.has_pcb_temp = true;
-      result.pcb_temperature_c = temp;
-    }
-  }
-  
-  // Control box temperature (offset 18)
-  if (len >= 22) {
-    float temp = decode_float_be(data, 18);
-    if (!std::isnan(temp) && temp >= -20 && temp <= 150) {
-      result.has_control_box_temp = true;
-      result.control_box_temperature_c = temp;
-    }
-  }
-  
-  return result;
+  return true;
 }
 
 }  // namespace protocol

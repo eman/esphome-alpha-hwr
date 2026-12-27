@@ -201,6 +201,14 @@ size_t build_data_object_set(uint16_t sub_id, uint16_t obj_id,
 size_t build_command_info(uint8_t class_byte, uint32_t register_addr,
                            uint8_t *packet_out, uint8_t source = SOURCE_ADDRESS);
 
+/// Size of a generic outbound telegram, or zero if the builder will refuse it.
+/// Keep the existing transmit limit (DA + SA + APDU <= 253). The receiver
+/// accepts the full 259-byte telegram described above. Check before adding
+/// the four header bytes and two CRC bytes so even SIZE_MAX cannot wrap.
+constexpr size_t geni_packet_size(size_t apdu_len) {
+  return apdu_len <= MAX_PDU_LEN - 2 ? apdu_len + 6 : 0;
+}
+
 /**
  * Build generic GENI packet with APDU.
  * 
@@ -215,8 +223,8 @@ size_t build_command_info(uint8_t class_byte, uint32_t register_addr,
  * @param source Source address (typically 0xF8)
  * @param apdu Application Protocol Data Unit (command payload)
  * @param apdu_len Length of APDU
- * @param packet_out Output buffer (must be large enough for header + APDU + CRC)
- * @return Total packet length (including CRC)
+ * @param packet_out Output buffer of at least geni_packet_size(apdu_len) bytes
+ * @return Total packet length including CRC, or zero for an invalid APDU
  * 
  * Example - Class 7 string read:
  *   uint8_t apdu[] = {0x07, 0x01, string_id};

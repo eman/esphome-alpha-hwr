@@ -739,10 +739,10 @@ void test_the_full_connection_reaches_pump_ready() {
   // nothing goes on the wire at all. (`writes` records characteristic writes,
   // so the CCCD descriptor write is not among them.)
   //
-  // This assertion is what kills the stabilize-window-is-not-waited-out
-  // mutation. With SESSION_STABILIZE_MS at 0 the read chain starts immediately
-  // and the run still reaches Pump Ready, so the end-state assertion below
-  // would pass on its own.
+  // Run the scheduler long enough for a missing two-second delay to show:
+  // the first device-info read has its own one-second timer, and the next
+  // loop sends the queued request. Checking at subscription misses both.
+  r.advance(1800, 18);
   TEST_ASSERT(esp_gattc_mock().writes.empty(),
               "Subscribed, and nothing has been written -- the stabilize window "
               "sends no frames");

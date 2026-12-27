@@ -153,30 +153,12 @@ size_t build_command_info(uint8_t class_byte, uint32_t register_addr,
 size_t build_geni_packet(uint8_t service_id, uint8_t source,
                           const uint8_t *apdu, size_t apdu_len,
                           uint8_t *packet_out) {
-  // Calculate frame length: DA (1) + SA (1) + APDU
-  size_t length = 1 + 1 + apdu_len;
-
-  // The bound is the PROTOCOL's, and it is smaller than the length byte allows.
-  //
-  // GENIbus caps a telegram at 259 bytes and its PDU at 253 (App. Prog. Manual,
-  // "Short form technical specification"), which is what MAX_PDU_LEN encodes.
-  // The old test was `length > 255` -- the widest value the length byte can
-  // hold -- and that admitted telegrams this function then wrote past the end
-  // of: a frame is `length + 4` bytes on the wire, so an accepted length of 255
-  // wrote 259 bytes, and every caller passes a 256-byte buffer.
-  //
-  // Latent rather than live: the largest APDU anything here builds is the
-  // 53-byte schedule write, so no call has ever come close. It is fixed because
-  // the ceiling being above the buffer is not a property anyone should have to
-  // re-derive, and because the protocol's own number is the correct one.
-  //
-  // The cap alone was not the whole repair. MAX_PDU_LEN still yields a 257-byte
-  // telegram, so the callers' buffers had to grow to MAX_TELEGRAM_LEN as well --
-  // a legal frame simply did not fit in the 256 bytes they were declaring.
-  if (length > protocol::MAX_PDU_LEN) {
-    return 0;  // APDU too large for a single GENI telegram
+  const size_t packet_len = geni_packet_size(apdu_len);
+  if (packet_len == 0 || (apdu == nullptr && apdu_len != 0)) {
+    return 0;
   }
-  
+
+  const size_t length = 2 + apdu_len;  // DA + SA + APDU
   // Build frame header
   packet_out[0] = FRAME_START;  // 0x27
   packet_out[1] = length & 0xFF;
@@ -188,17 +170,11 @@ size_t build_geni_packet(uint8_t service_id, uint8_t source,
     packet_out[4 + i] = apdu[i];
   }
   
-  // Calculate CRC over everything after start byte, before CRC
-  size_t crc_data_len = 1 + length;  // Length byte + ServiceID + Source + APDU
-  uint16_t crc = calc_crc16_read(&packet_out[1], crc_data_len);
-  
-  // Append CRC
-  size_t crc_offset = 1 + crc_data_len;
-  packet_out[crc_offset] = (crc >> 8) & 0xFF;     // CRC high byte
-  packet_out[crc_offset + 1] = crc & 0xFF;        // CRC low byte
-  
-  // Return total packet length (frame + CRC)
-  return crc_offset + 2;
+  // CRC covers the length byte through the last APDU byte.
+  const uint16_t crc = calc_crc16_read(packet_out + 1, packet_len - 3);
+  packet_out[packet_len - 2] = (crc >> 8) & 0xFF;
+  packet_out[packet_len - 1] = crc & 0xFF;
+  return packet_len;
 }
 
 }  // namespace protocol

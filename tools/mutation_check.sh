@@ -1447,10 +1447,9 @@ MUTATIONS=(
 # not the write that was rushed but the one after it, which is why it needs an
 # entry rather than an argument.
 "set-ack-timeout-is-zero|components/alpha_hwr/transport.h|  static constexpr uint32_t SET_ACK_TIMEOUT_MS = 400;|  static constexpr uint32_t SET_ACK_TIMEOUT_MS = 0;"
-# The telegram size ceilings are the protocol's, and the buffer has to hold the
-# largest legal one: MAX_PDU_LEN yields a 257-byte telegram, which did not fit
-# the 256-byte buffers callers declared.
-"builder-cap-is-the-length-byte-not-the-pdu|components/alpha_hwr/frame_builder.cpp|  if (length > protocol::MAX_PDU_LEN) {|  if (length > 255) {"
+# Raising the outbound builder's historical limit to the length byte's
+# maximum would also accept the two APDU sizes it currently refuses.
+"builder-cap-is-the-length-byte-not-the-pdu|components/alpha_hwr/frame_builder.h|  return apdu_len <= MAX_PDU_LEN - 2 ? apdu_len + 6 : 0;|  return apdu_len <= MAX_PDU_LEN ? apdu_len + 6 : 0;"
 # The pre-#208 match condition. A 0xC1 or 0x41 refusal fails this test, falls
 # past the len >= 11 floor, and dies by 3 s timeout instead of being reported.
 "short-ack-matches-only-the-two-known-heads|components/alpha_hwr/transport.cpp|    const bool short_ack_shape = awaiting_short_ack && valid_short_reply;|    const bool short_ack_shape = awaiting_short_ack && valid_short_reply && (data[5] == 0x01 || data[5] == 0x81);"
@@ -1854,7 +1853,10 @@ MUTATIONS=(
 "review-statistics-start-count-poll|components/alpha_hwr/alpha_hwr.cpp|start_count_sensor_ != nullptr|false"
 "review-polls-before-statistics-ready|components/alpha_hwr/alpha_hwr.cpp|    if (chain_products_complete_() && is_state_synchronized()) {\n      // Reuse one statistics read|    if (is_state_synchronized()) {\n      // Reuse one statistics read"
 "review-polls-before-cache-ready|components/alpha_hwr/alpha_hwr.cpp|    if (chain_products_complete_() && is_state_synchronized()) {\n      // Reuse one statistics read|    if (chain_products_complete_()) {\n      // Reuse one statistics read"
-"review-motor-fields-consume-crc|components/alpha_hwr/telemetry_decoder.cpp|  len -= 2;|  // mutated: include the CRC in motor fields"
+"review-motor-field-object-window|components/alpha_hwr/telemetry_decoder.cpp|  // DC power (offset 16, float[4])\n  if (len >= 20) {|  // DC power (offset 16, float[4])\n  if (len >= 18) {"
+"fault-retry-starves-other-sensor|components/alpha_hwr/telemetry_service.cpp|      reading_warnings_ = !reading_warnings_;|      (void) 0;"
+"fault-retry-skips-late-reply-window|components/alpha_hwr/telemetry_service.cpp|millis() - fault_guard_ms_ < core::Transport::STALE_REPLY_WINDOW_MS|false"
+"fault-poll-reenters-on-publish|components/alpha_hwr/telemetry_service.cpp|      sensor_publisher_->publish_alarms(faults.codes);|      fault_poll_ = FaultPoll::IDLE;\n      sensor_publisher_->publish_alarms(faults.codes);"
 )
 
 if [[ "${1:-}" == "--list" ]]; then

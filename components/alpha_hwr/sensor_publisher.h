@@ -27,14 +27,15 @@
  * 
  * telemetry_service_.set_sensor_publisher(&sensor_publisher_);
  * 
- * // Later, in TelemetryService::handle_motor_state_response():
- * auto motor = protocol::decode_motor_state_response(data, len);
+ * // Later, in TelemetryService::on_packet():
+ * auto motor = protocol::decode_motor_state_response(object.body, object.body_len);
  * sensor_publisher_->publish_motor_state(motor);
  * ```
  */
 
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/core/log.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
@@ -95,6 +96,8 @@ class SensorPublisher {
   void setup_head_rate_callback();
 
 #ifdef USE_TEXT_SENSOR
+  bool has_alarms_sensor() const { return alarms_sensor_ != nullptr; }
+  bool has_warnings_sensor() const { return warnings_sensor_ != nullptr; }
   void set_alarms_text_sensor(text_sensor::TextSensor *sensor) { alarms_sensor_ = sensor; }
   void set_warnings_text_sensor(text_sensor::TextSensor *sensor) { warnings_sensor_ = sensor; }
 #endif

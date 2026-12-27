@@ -9,6 +9,7 @@
 #include "telemetry_service.h"
 
 #include <cinttypes>
+#include <utility>
 
 #include "transport.h"
 #include "codec.h"
@@ -52,7 +53,12 @@ void TelemetryService::stop() {
   
   ESP_LOGI(TAG, "Stopping telemetry service");
   running_ = false;
-  energy_generation_++;
+#ifdef USE_TEXT_SENSOR
+  fault_poll_ = FaultPoll::IDLE;
+  alarms_unsupported_ = false;
+  warnings_unsupported_ = false;
+#endif
+  generation_++;
   energy_read_pending_ = false;
   energy_attempted_ = false;
   energy_read_state_ = EnergyReadState::UNKNOWN;
@@ -63,16 +69,13 @@ bool TelemetryService::is_running() const {
 }
 
 void TelemetryService::send_read_request(uint32_t register_addr) {
-  // Build the read packet using frame_builder
-  uint8_t packet_raw[11];  // Class 10 read packets are always 11 bytes
-  protocol::build_class10_read(register_addr, packet_raw);
-  
-  std::vector<uint8_t> packet(packet_raw, packet_raw + 11);
+  std::vector<uint8_t> packet(11);  // Class 10 read packets are always 11 bytes
+  protocol::build_class10_read(register_addr, packet.data());
   
   ESP_LOGV(TAG, "Queueing READ request for register 0x%06" PRIX32, register_addr);
   
-  // Send via transport queue (no response matching here as telemetry uses various OpSpecs)
-  this->transport_.send_command(packet);
+  // Telemetry replies are routed by object type in on_packet().
+  this->transport_.send_command(std::move(packet));
 }
 
 void TelemetryService::poll() {
@@ -83,10 +86,7 @@ void TelemetryService::poll() {
   
   ESP_LOGD(TAG, "Polling telemetry registers...");
   
-  // Reset alarm/warning response toggle (alarms queued first, then warnings)
-  next_09_is_warnings_ = false;
-  
-  // Queue energy first when due, so this poll's legacy reads cannot leave
+  // Queue energy first when due, so this poll's unawaited reads cannot leave
   // unidentified refusals ahead of its awaited request.
   poll_energy_();
 
@@ -94,106 +94,145 @@ void TelemetryService::poll() {
   send_read_request(0x570045); // Motor state
   send_read_request(0x5D0122); // Flow/pressure
   send_read_request(0x5D012C); // Temperature
-  send_read_request(0x580000); // Alarms
-  send_read_request(0x58000B); // Warnings
+#ifdef USE_TEXT_SENSOR
+  poll_faults_();
+#endif
 }
 
 void TelemetryService::on_packet(const uint8_t* data, size_t len) {
-  // Parse frame using protocol layer
-  protocol::ParsedFrame frame = protocol::parse_frame(data, len);
-  
-  // Validate frame structure and CRC before decoding.
-  if (!protocol::validate_frame_integrity(frame)) {
-    ESP_LOGD(TAG, "Invalid frame integrity, ignoring");
+  protocol::Class10ObjectView object;
+  if (!protocol::parse_class10_object(data, len, object)) {
     return;
   }
-  
-  // Check for response frame (we only process responses)
-  if (frame.frame_type != protocol::FrameType::RESPONSE) {
-    ESP_LOGD(TAG, "Not a response frame, ignoring");
-    return;
-  }
-  
-  // Check for Class 10 (we only handle Class 10 for now)
-  if (frame.class_byte != protocol::CLASS_10) {
-    ESP_LOGD(TAG, "Not Class 10 (got 0x%02X), ignoring", frame.class_byte);
-    return;
-  }
-  
-  uint8_t opspec = frame.opspec;
-  ESP_LOGV(TAG, "Class 10 packet, OpSpec: 0x%02X, Sub=0x%04X, Obj=0x%04X", 
-           opspec, frame.sub_id, frame.obj_id);
-  
-  // Route to appropriate handler based on OpSpec
-  switch (opspec) {
-    case 0x30:  // Motor state response
-      handle_motor_state_response(data, len);
-      break;
-    
-    case 0x2B:  // Flow/pressure response
-      handle_flow_pressure_response(data, len);
-      break;
-    
-    case 0x14:  // Temperature response
-      handle_temperature_response(data, len);
-      break;
-    
-    case 0x09:  // Alarms/warnings register-read response (offset 13)
-    case 0x13:  // Alarms/warnings read response (offset 10)
-      if (len >= 10) {
-        uint16_t sub_id = protocol::decode_uint16_be(data, 6);
-        uint16_t obj_id = protocol::decode_uint16_be(data, 8);
-        
-        // For 0x13: sub_id/obj_id are actual Sub/Obj IDs
-        // For 0x09: sub_id is sequence number, obj_id is register ID
-        // Route alarms vs warnings by matching known patterns
-        if (opspec == 0x13 && obj_id == 0x0058) {
-          if (sub_id == 0x0000) {
-            handle_alarms_response(data, len, opspec);
-          } else if (sub_id == 0x000B) {
-            handle_warnings_response(data, len, opspec);
-          }
-        } else if (opspec == 0x09) {
-          // Register-read format: use the 3-byte register address from the
-          // request echo in the response (bytes 10-12 for opspec 0x09 responses
-          // with len >= 15). Fall back to poll-order toggle only if we can't
-          // distinguish by register address.
-          bool routed = false;
-          if (len >= 15) {
-            // Extract 3-byte register address echoed in the response
-            uint32_t reg_addr = (static_cast<uint32_t>(data[10]) << 16) |
-                                (static_cast<uint32_t>(data[11]) << 8) |
-                                static_cast<uint32_t>(data[12]);
-            if (reg_addr == 0x580000) {
-              handle_alarms_response(data, len, opspec);
-              routed = true;
-            } else if (reg_addr == 0x58000B) {
-              handle_warnings_response(data, len, opspec);
-              routed = true;
-            }
-          }
-          // Fallback: use polling order if register address wasn't available
-          if (!routed) {
-            if (!next_09_is_warnings_) {
-              handle_alarms_response(data, len, opspec);
-              next_09_is_warnings_ = true;
-            } else {
-              handle_warnings_response(data, len, opspec);
-            }
-          }
-        }
+
+  // Profile 52_7 defines these layouts. Motor v3's 41-byte body is also
+  // confirmed by HWR captures (00 01 00 03). Versions share the decoded prefix.
+  const uint8_t* body = object.body;
+  const size_t size = object.body_len;
+  switch (object.type) {
+    case protocol::TYPE_MOTOR_STATE:  // ProtectedMotorStateDetails
+      if (sensor_publisher_ && ((object.version == 1 && size >= 37) ||
+                                ((object.version == 2 || object.version == 3) && size >= 41))) {
+        sensor_publisher_->publish_motor_state(protocol::decode_motor_state_response(body, size));
       }
       break;
-    
-    case 0x0E:  // Passive notification
-      handle_passive_notification(data, len);
+
+    case protocol::TYPE_FLOW_PRESSURE:  // PumpedMediaRelatedProcessValuesExtended
+      if (sensor_publisher_ && object.version == 2 && size >= 36) {
+        sensor_publisher_->publish_flow_pressure(protocol::decode_flow_pressure_response(body, size));
+      }
       break;
-    
+
+    case protocol::TYPE_MEDIA_TEMPERATURE:  // MediaTemperatureInfo; v2 appends steady_state to v1's floats
+      if (sensor_publisher_ && ((object.version == 1 && size >= 12) || (object.version == 2 && size >= 13))) {
+        sensor_publisher_->publish_temperature(protocol::decode_temperature_response(body, size));
+      }
+      break;
+
+    case protocol::TYPE_OPERATION_STATUS:  // OperationStatusRequest
+      if (control_service_ && object.version == 1 && size >= 7) {
+        const uint8_t control_source = body[0];
+        const uint8_t operation_mode = body[1];
+        const uint8_t control_mode = body[2];
+        const float setpoint = protocol::decode_float_be(body, 3);
+        control_service_->update_mode_from_notification(control_mode, operation_mode, setpoint, control_source);
+      }
+      break;
+
     default:
-      ESP_LOGD(TAG, "Unhandled OpSpec: 0x%02X", opspec);
+      ESP_LOGV(TAG, "Unhandled telemetry type %u v%u", object.type, object.version);
       break;
   }
 }
+
+#ifdef USE_TEXT_SENSOR
+void TelemetryService::poll_faults_() {
+  if (!sensor_publisher_ || fault_poll_ == FaultPoll::PENDING || fault_poll_ == FaultPoll::RETRY_PENDING) {
+    return;
+  }
+
+  const bool alarms = sensor_publisher_->has_alarms_sensor() && !alarms_unsupported_;
+  const bool warnings = sensor_publisher_->has_warnings_sensor() && !warnings_unsupported_;
+  if (!alarms && !warnings) {
+    return;
+  }
+  if (fault_poll_ != FaultPoll::IDLE && millis() - fault_guard_ms_ < core::Transport::STALE_REPLY_WINDOW_MS) {
+    return;
+  }
+
+  // Retry the failed instance alone. If that also fails, give the other
+  // configured sensor a turn after the same late-reply window.
+  const bool retry = fault_poll_ == FaultPoll::RETRY;
+  const bool warnings_first = !alarms || (retry && reading_warnings_ && warnings);
+  send_fault_read_request(warnings_first, retry);
+}
+
+void TelemetryService::send_fault_read_request(bool warnings, bool retry) {
+  // Both 88/0 and 88/11 answer with FaultsByArrayExtended (570 v1).
+  // Keep the instance here so the callback captures only two words on ESP32.
+  reading_warnings_ = warnings;
+  fault_poll_ = retry ? FaultPoll::RETRY_PENDING : FaultPoll::PENDING;
+  const uint32_t generation = generation_;
+  transport_.send_class10_object_read(88, warnings ? 11 : 0, protocol::TYPE_FAULTS, 1,
+      [this, generation](bool success, const uint8_t* payload, size_t len) {
+        if (generation == generation_ && running_) {
+          handle_fault_response(success, payload, len);
+        }
+      });
+}
+
+void TelemetryService::handle_fault_response(bool success, const uint8_t* payload, size_t len) {
+  // A short refusal may belong to an unawaited read. Only Unknown Data
+  // Item naming Object 88 identifies the fault request.
+  protocol::ShortClass10Reply reply;
+  if (!success && protocol::parse_short_class10_reply(payload, len, reply) &&
+      reply.ack == protocol::ApduAck::UNKNOWN_DATA_ITEM && payload[6] == 88) {
+    bool& unsupported = reading_warnings_ ? warnings_unsupported_ : alarms_unsupported_;
+    unsupported = true;
+    fault_poll_ = FaultPoll::IDLE;
+    ESP_LOGW(TAG, "Fault read 88/%u unsupported until reconnect", reading_warnings_ ? 11U : 0U);
+    return;
+  }
+
+  const bool retry = fault_poll_ == FaultPoll::RETRY_PENDING;
+  protocol::AlarmWarningTelemetry faults;
+  if (!success || !protocol::decode_faults_payload(payload, len, faults)) {
+    if (retry) {
+      reading_warnings_ = !reading_warnings_;
+    }
+    fault_guard_ms_ = millis();
+    fault_poll_ = FaultPoll::RETRY;
+    ESP_LOGD(TAG, "Fault read failed or invalid, keeping previous codes");
+    return;
+  }
+
+  // Publishing can synchronously trigger another poll or stop the session.
+  // Keep this request pending until the sensor callbacks have returned.
+  const uint32_t generation = generation_;
+  if (sensor_publisher_) {
+    if (reading_warnings_) {
+      sensor_publisher_->publish_warnings(faults.codes);
+    } else {
+      sensor_publisher_->publish_alarms(faults.codes);
+    }
+  }
+  if (generation != generation_) {
+    return;
+  }
+
+  if (retry) {
+    // A delayed reply could have answered the retry. Allow a second
+    // reply to drain before requesting the other instance.
+    fault_guard_ms_ = millis();
+    fault_poll_ = FaultPoll::DRAINING;
+  } else if (!reading_warnings_ && !warnings_unsupported_ && sensor_publisher_ &&
+             sensor_publisher_->has_warnings_sensor()) {
+    send_fault_read_request(true, false);
+  } else {
+    fault_poll_ = FaultPoll::IDLE;
+  }
+}
+#endif
 
 void TelemetryService::set_energy_read_state_(EnergyReadState state, const char* reason) {
   if (energy_read_state_ == state) {
@@ -223,12 +262,12 @@ void TelemetryService::poll_energy_() {
   energy_attempted_ = true;
   last_energy_attempt_ms_ = now;
   energy_read_pending_ = true;
-  const uint32_t generation = energy_generation_;
+  const uint32_t generation = generation_;
   // OverallEnergyConsumption (type 232 v1); successful payloads are validated
   // by Transport before reaching the decoder. No passive energy publication.
   transport_.send_class10_object_read(87, 1, 232, 1,
       [this, generation](bool success, const uint8_t* payload, size_t len) {
-        if (generation != energy_generation_ || !running_) {
+        if (generation != generation_ || !running_) {
           return;
         }
         energy_read_pending_ = false;
@@ -255,142 +294,6 @@ void TelemetryService::poll_energy_() {
           set_energy_read_state_(EnergyReadState::FAILED);
         }
       });
-}
-
-void TelemetryService::handle_motor_state_response(const uint8_t* data, size_t len) {
-  
-  // Decode motor state using telemetry decoder
-  protocol::MotorStateTelemetry motor = protocol::decode_motor_state_response(data, len);
-  
-  // Publish to sensors
-  if (sensor_publisher_) {
-    sensor_publisher_->publish_motor_state(motor);
-  }
-}
-
-void TelemetryService::handle_flow_pressure_response(const uint8_t* data, size_t len) {
-  
-  // Decode flow/pressure using telemetry decoder
-  protocol::FlowPressureTelemetry flow = protocol::decode_flow_pressure_response(data, len);
-  
-  // Publish to sensors
-  if (sensor_publisher_) {
-    sensor_publisher_->publish_flow_pressure(flow);
-  }
-}
-
-void TelemetryService::handle_temperature_response(const uint8_t* data, size_t len) {
-  
-  // Decode temperature using telemetry decoder
-  protocol::TemperatureTelemetry temp = protocol::decode_temperature_response(data, len);
-  
-  // Publish to sensors
-  if (sensor_publisher_) {
-    sensor_publisher_->publish_temperature(temp);
-  }
-}
-
-void TelemetryService::handle_alarms_response(const uint8_t* data, size_t len, uint8_t opspec) {
-  ESP_LOGD(TAG, "Alarms response (OpSpec 0x%02X)", opspec);
-  
-  // Decode alarms using telemetry decoder (opspec determines data offset)
-  protocol::AlarmWarningTelemetry alarms = protocol::decode_alarms_warnings_response(data, len, opspec);
-  
-  // Publish to sensors
-  if (sensor_publisher_) {
-    sensor_publisher_->publish_alarms(alarms.codes);
-  }
-}
-
-void TelemetryService::handle_warnings_response(const uint8_t* data, size_t len, uint8_t opspec) {
-  ESP_LOGD(TAG, "Warnings response (OpSpec 0x%02X)", opspec);
-  
-  // Decode warnings using telemetry decoder (opspec determines data offset)
-  protocol::AlarmWarningTelemetry warnings = protocol::decode_alarms_warnings_response(data, len, opspec);
-  
-  // Publish to sensors
-  if (sensor_publisher_) {
-    sensor_publisher_->publish_warnings(warnings.codes);
-  }
-}
-
-void TelemetryService::handle_passive_notification(const uint8_t* data, size_t len) {
-  if (len < 10) {
-    return;
-  }
-  
-  uint16_t sub_id = protocol::decode_uint16_be(data, 6);
-  uint16_t obj_id = protocol::decode_uint16_be(data, 8);
-  
-  ESP_LOGD(TAG, "Passive telemetry notification: Sub=0x%04X, Obj=0x%04X", sub_id, obj_id);
-  
-  // Standard Motor State (Sub 0x0045, Obj 0x0057 = Decimal Sub 69, Obj 87)
-  if (sub_id == 0x0045 && obj_id == 0x0057) {
-    protocol::MotorStateTelemetry motor = protocol::decode_passive_motor_state(data, len);
-    if (sensor_publisher_) {
-      sensor_publisher_->publish_motor_state(motor);
-    }
-  }
-  // Standard Flow/Head (Sub 0x0122, Obj 0x005D = Decimal Sub 290, Obj 93)
-  else if (sub_id == 0x0122 && obj_id == 0x005D) {
-    protocol::FlowPressureTelemetry flow = protocol::decode_passive_flow_pressure(data, len);
-    if (sensor_publisher_) {
-      sensor_publisher_->publish_flow_pressure(flow);
-    }
-  }
-  // Standard Temperature (Sub 0x012C, Obj 0x005D = Decimal Sub 300, Obj 93)
-  else if (sub_id == 0x012C && obj_id == 0x005D) {
-    protocol::TemperatureTelemetry temp = protocol::decode_passive_temperature(data, len);
-    if (sensor_publisher_) {
-      sensor_publisher_->publish_temperature(temp);
-    }
-  }
-  // Control Mode Status (OpSpec 0x0E, Sub 0x0001, Obj 0x2F01 = Decimal Sub 1, Obj 12033)
-  // This is the passive notification that contains control mode, operation mode, and setpoint
-  // Reference: Python control.py lines 470-496 (checks full packet length, not just payload)
-  else if (sub_id == 0x0001 && obj_id == 0x2F01) {
-    ESP_LOGI(TAG, "Control mode notification received (Obj 0x2F01, Sub 1)");
-    
-    if (len >= 12) {  // Need header + CRC before payload parsing
-      const uint8_t* payload = data + 10;
-      size_t payload_len = len - 12;  // Full packet minus header (10) and CRC (2)
-      
-      // Payload structure: [00 00 XX][control_source][operation_mode][control_mode][setpoint(4 bytes float)]
-      size_t offset =
-          (payload_len >= 3 && payload[0] == 0x00 && payload[1] == 0x00) ? 3 : 0;
-      
-      if (payload_len >= offset + 7) {
-        uint8_t control_source = payload[offset];
-        uint8_t operation_mode = payload[offset + 1];
-        uint8_t control_mode = payload[offset + 2];
-        
-        // Extract setpoint as big-endian float (4 bytes at offset+3)
-        float setpoint = protocol::decode_float_be(payload, offset + 3);
-        
-        ESP_LOGI(TAG, "Control Mode Status: mode=%d, op_mode=%d, setpoint=%.2f, source=%d",
-                 control_mode, operation_mode, setpoint, control_source);
-        
-        // Update ControlService with the mode and control_source from passive notification.
-        // Fix #53: pass control_source so the Remote Mode switch reflects actual pump state.
-        if (control_service_) {
-          control_service_->update_mode_from_notification(control_mode, operation_mode, setpoint,
-                                                         control_source);
-        } else {
-          ESP_LOGW(TAG, "Control service not set, cannot update mode");
-        }
-      } else {
-        ESP_LOGW(TAG,
-                 "Control mode payload too short for parsing: %zu bytes (need >= %zu)",
-                 payload_len, offset + 7);
-      }
-    } else {
-      ESP_LOGW(TAG, "Control mode packet too short: %zu bytes (need at least 12)",
-               len);
-    }
-  }
-  else {
-    ESP_LOGV(TAG, "Unknown passive notification (Sub=0x%04X, Obj=0x%04X)", sub_id, obj_id);
-  }
 }
 
 }  // namespace services
